@@ -757,12 +757,18 @@ pub fn add_album_tag(
     tag_name: &str,
     category: &str,
 ) -> Result<Album> {
-    let tag_id = get_or_create_tag_with_category(conn, tag_name, category)?;
-    if tag_id > 0 {
-        conn.execute(
-            "INSERT OR IGNORE INTO album_tags (album_id, tag_id, is_primary) VALUES (?1, ?2, 0)",
-            params![album_id, tag_id],
-        )?;
+    for part in tag_name.split(';') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tag_id = get_or_create_tag_with_category(conn, trimmed, category)?;
+        if tag_id > 0 {
+            conn.execute(
+                "INSERT OR IGNORE INTO album_tags (album_id, tag_id, is_primary) VALUES (?1, ?2, 0)",
+                params![album_id, tag_id],
+            )?;
+        }
     }
     get_album(conn, album_id)
 }
@@ -789,12 +795,18 @@ pub fn add_track_tag(
     tag_name: &str,
     category: &str,
 ) -> Result<Vec<String>> {
-    let tag_id = get_or_create_tag_with_category(conn, tag_name, category)?;
-    if tag_id > 0 {
-        conn.execute(
-            "INSERT OR IGNORE INTO track_tags (track_id, tag_id) VALUES (?1, ?2)",
-            params![track_id, tag_id],
-        )?;
+    for part in tag_name.split(';') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tag_id = get_or_create_tag_with_category(conn, trimmed, category)?;
+        if tag_id > 0 {
+            conn.execute(
+                "INSERT OR IGNORE INTO track_tags (track_id, tag_id) VALUES (?1, ?2)",
+                params![track_id, tag_id],
+            )?;
+        }
     }
     get_track_tags(conn, track_id)
 }
@@ -821,13 +833,28 @@ pub fn add_tracks_tag(
     tag_name: &str,
     category: &str,
 ) -> Result<()> {
-    let tag_id = get_or_create_tag_with_category(conn, tag_name, category)?;
-    if tag_id > 0 && !track_ids.is_empty() {
+    if track_ids.is_empty() {
+        return Ok(());
+    }
+    let mut tag_ids = Vec::new();
+    for part in tag_name.split(';') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tag_id = get_or_create_tag_with_category(conn, trimmed, category)?;
+        if tag_id > 0 && !tag_ids.contains(&tag_id) {
+            tag_ids.push(tag_id);
+        }
+    }
+    if !tag_ids.is_empty() {
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare("INSERT OR IGNORE INTO track_tags (track_id, tag_id) VALUES (?1, ?2)")?;
             for &tid in track_ids {
-                stmt.execute(params![tid, tag_id])?;
+                for &tag_id in &tag_ids {
+                    stmt.execute(params![tid, tag_id])?;
+                }
             }
         }
         tx.commit()?;
@@ -940,4 +967,49 @@ pub fn get_all_used_cover_filenames(conn: &Connection) -> Result<std::collection
         }
     }
     Ok(used_filenames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_add_multiple_tags_split_by_semicolon() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO albums (title, artist) VALUES (?1, ?2)",
+            params!["Test Album", "Test Artist"],
+        )
+        .unwrap();
+        let album_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO tracks (album_id, title, duration_secs, file_path) VALUES (?1, ?2, ?3, ?4)",
+            params![album_id, "Track 1", 180, "C:/music/track1.mp3"],
+        )
+        .unwrap();
+        let track1_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO tracks (album_id, title, duration_secs, file_path) VALUES (?1, ?2, ?3, ?4)",
+            params![album_id, "Track 2", 200, "C:/music/track2.mp3"],
+        )
+        .unwrap();
+        let track2_id = conn.last_insert_rowid();
+
+        // アルバムタグに「;」区切りで複数登録
+        let album = add_album_tag(&conn, album_id, "Rock; Pop ; ; Indie ", "genre").unwrap();
+        assert_eq!(album.tags, vec!["Indie", "Pop", "Rock"]);
+
+        // 単曲タグに「;」区切りで複数登録
+        let track1_tags = add_track_tag(&conn, track1_id, "Composer A; Composer B", "composer").unwrap();
+        assert_eq!(track1_tags, vec!["Composer A", "Composer B"]);
+
+        // 複数曲タグ一括追加に「;」区切りで複数登録
+        add_tracks_tag(&mut conn, &[track1_id, track2_id], "Tag1 ; Tag2", "other").unwrap();
+        let track2_tags = get_track_tags(&conn, track2_id).unwrap();
+        assert_eq!(track2_tags, vec!["Tag1", "Tag2"]);
+    }
 }

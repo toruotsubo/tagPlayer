@@ -897,96 +897,128 @@ pub fn scan_and_save_directory(
     let mut total_tracks_inserted = 0;
 
     for ((_, _), group) in album_groups {
-        let cover_data = group.cover_data.or_else(|| {
-            if let Some(first_track) = group.tracks.first() {
-                let track_path = Path::new(&first_track.file_path);
-                let parent = track_path.parent();
-                // 1. トラックが存在するフォルダ (例: .../Album/ または .../Album/Disc 1/)
-                if let Some(c) = parent.and_then(find_folder_cover) {
-                    return Some(c);
+        // トラックが既に登録済みか確認し、未登録のトラックのみを抽出
+        let mut existing_album_id: Option<i64> = None;
+        let mut new_tracks: Vec<RawTrackMeta> = Vec::new();
+
+        for track_meta in group.tracks {
+            let existing: Result<(i64, i64), _> = tx.query_row(
+                "SELECT id, album_id FROM tracks WHERE file_path = ?1",
+                params![track_meta.file_path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            );
+            if let Ok((_track_id, alb_id)) = existing {
+                if existing_album_id.is_none() {
+                    existing_album_id = Some(alb_id);
                 }
-                // 2. 親フォルダ (例: .../Album/Disc 1/ の場合の .../Album/)
-                if let Some(grandparent) = parent.and_then(|p| p.parent()) {
-                    if let Some(c) = find_folder_cover(grandparent) {
-                        return Some(c);
-                    }
-                }
-                None
             } else {
-                None
-            }
-        });
-
-        let cover_url = if let Some((data, mime)) = cover_data {
-            let key = format!("{}-{}", group.title, group.artist);
-            save_cover_art(cache_dir, &key, &data, mime.as_deref())
-        } else {
-            None
-        };
-
-        // アルバムレコードを登録 (INSERT OR IGNORE)
-        tx.execute(
-            "
-            INSERT INTO albums (title, artist, release_year, genre, cover_url)
-            VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT(title, artist) DO UPDATE SET
-                release_year = COALESCE(excluded.release_year, albums.release_year),
-                genre = COALESCE(excluded.genre, albums.genre),
-                cover_url = COALESCE(excluded.cover_url, albums.cover_url)
-            ",
-            params![group.title, group.artist, group.year, group.genre, cover_url],
-        ).map_err(|e| e.to_string())?;
-
-        let album_id: i64 = tx.query_row(
-            "SELECT id FROM albums WHERE title = ?1 AND artist = ?2",
-            params![group.title, group.artist],
-            |row| row.get(0),
-        ).map_err(|e| e.to_string())?;
-
-        // アルバムデフォルトタグの登録
-        let (album_tags, _) = compute_default_tags(
-            &group.artist,
-            None,
-            None,
-            group.genre.as_deref(),
-            group.year,
-        );
-
-        for at in album_tags {
-            let (category, is_primary) = if group.genre.as_deref() == Some(at.as_str()) {
-                ("genre", 1)
-            } else if at == group.artist {
-                ("artist", 1)
-            } else if group.year.map(|year| year.to_string()) == Some(at.clone()) {
-                ("release_year", 1)
-            } else {
-                ("other", 0)
-            };
-            if let Ok(tag_id) = get_or_create_tag_with_category(&tx, &at, category) {
-                if tag_id > 0 {
-                    let _ = tx.execute(
-                        "INSERT INTO album_tags (album_id, tag_id, is_primary) VALUES (?1, ?2, ?3)
-                         ON CONFLICT(album_id, tag_id) DO UPDATE SET is_primary = MAX(album_tags.is_primary, excluded.is_primary)",
-                        params![album_id, tag_id, is_primary],
-                    );
-                }
+                new_tracks.push(track_meta);
             }
         }
 
-        // トラックの登録
-        for track_meta in group.tracks {
+        // グループ内の全トラックが既に登録済みの場合はスキップ（編集済みのタイトル・カバー・タグ・Primary設定を保護）
+        if new_tracks.is_empty() {
+            continue;
+        }
+
+        // 既存トラックから album_id が見つからなかった場合、同名のアルバムが既にあるか確認
+        if existing_album_id.is_none() {
+            existing_album_id = tx
+                .query_row(
+                    "SELECT id FROM albums WHERE title = ?1 AND artist = ?2",
+                    params![group.title, group.artist],
+                    |row| row.get(0),
+                )
+                .ok();
+        }
+
+        let album_id = if let Some(alb_id) = existing_album_id {
+            // 既存アルバムに未登録曲を追加する場合: カバー画像や既存タグ・Primaryタグは上書きしない
             tx.execute(
-                "
-                INSERT INTO tracks (album_id, title, artist, composer, track_number, disc_number, duration_secs, file_path)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                ON CONFLICT(file_path) DO UPDATE SET
-                    title = excluded.title,
-                    artist = excluded.artist,
-                    composer = excluded.composer,
-                    track_number = excluded.track_number,
-                    disc_number = excluded.disc_number,
-                    duration_secs = excluded.duration_secs
-                ",
+                "UPDATE albums SET
+                    release_year = COALESCE(release_year, ?1),
+                    genre = COALESCE(genre, ?2)
+                 WHERE id = ?3",
+                params![group.year, group.genre, alb_id],
+            )
+            .map_err(|e| e.to_string())?;
+            alb_id
+        } else {
+            // 新規アルバムの登録
+            let cover_data = group.cover_data.or_else(|| {
+                if let Some(first_track) = new_tracks.first() {
+                    let track_path = Path::new(&first_track.file_path);
+                    let parent = track_path.parent();
+                    // 1. トラックが存在するフォルダ (例: .../Album/ または .../Album/Disc 1/)
+                    if let Some(c) = parent.and_then(find_folder_cover) {
+                        return Some(c);
+                    }
+                    // 2. 親フォルダ (例: .../Album/Disc 1/ の場合の .../Album/)
+                    if let Some(grandparent) = parent.and_then(|p| p.parent()) {
+                        if let Some(c) = find_folder_cover(grandparent) {
+                            return Some(c);
+                        }
+                    }
+                    None
+                } else {
+                    None
+                }
+            });
+
+            let cover_url = if let Some((data, mime)) = cover_data {
+                let key = format!("{}-{}", group.title, group.artist);
+                save_cover_art(cache_dir, &key, &data, mime.as_deref())
+            } else {
+                None
+            };
+
+            tx.execute(
+                "INSERT INTO albums (title, artist, release_year, genre, cover_url)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![group.title, group.artist, group.year, group.genre, cover_url],
+            )
+            .map_err(|e| e.to_string())?;
+
+            let new_alb_id = tx.last_insert_rowid();
+
+            // アルバムデフォルトタグの登録（新規アルバム作成時のみ）
+            let (album_tags, _) = compute_default_tags(
+                &group.artist,
+                None,
+                None,
+                group.genre.as_deref(),
+                group.year,
+            );
+
+            for at in album_tags {
+                let (category, is_primary) = if group.genre.as_deref() == Some(at.as_str()) {
+                    ("genre", 1)
+                } else if at == group.artist {
+                    ("artist", 1)
+                } else if group.year.map(|year| year.to_string()) == Some(at.clone()) {
+                    ("release_year", 1)
+                } else {
+                    ("other", 0)
+                };
+                if let Ok(tag_id) = get_or_create_tag_with_category(&tx, &at, category) {
+                    if tag_id > 0 {
+                        let _ = tx.execute(
+                            "INSERT INTO album_tags (album_id, tag_id, is_primary) VALUES (?1, ?2, ?3)
+                             ON CONFLICT(album_id, tag_id) DO UPDATE SET is_primary = MAX(album_tags.is_primary, excluded.is_primary)",
+                            params![new_alb_id, tag_id, is_primary],
+                        );
+                    }
+                }
+            }
+
+            new_alb_id
+        };
+
+        // 未登録トラックの登録
+        for track_meta in new_tracks {
+            tx.execute(
+                "INSERT INTO tracks (album_id, title, artist, composer, track_number, disc_number, duration_secs, file_path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     album_id,
                     track_meta.title,
@@ -997,17 +1029,13 @@ pub fn scan_and_save_directory(
                     track_meta.duration_secs,
                     track_meta.file_path,
                 ],
-            ).map_err(|e| e.to_string())?;
+            )
+            .map_err(|e| e.to_string())?;
 
-            let track_id: i64 = tx.query_row(
-                "SELECT id FROM tracks WHERE file_path = ?1",
-                params![track_meta.file_path],
-                |row| row.get(0),
-            ).map_err(|e| e.to_string())?;
-
+            let track_id = tx.last_insert_rowid();
             total_tracks_inserted += 1;
 
-            // 曲デフォルトタグの登録
+            // 曲デフォルトタグの登録（新規トラック登録時のみ）
             let (_, track_tags) = compute_default_tags(
                 &group.artist,
                 track_meta.track_artist.as_deref(),
@@ -1045,11 +1073,12 @@ pub fn scan_and_save_directory(
 
     let albums = get_all_albums(conn).map_err(|e| e.to_string())?;
     let tags = get_all_tags(conn).map_err(|e| e.to_string())?;
+    let total_tracks = albums.iter().map(|a| a.track_count).sum::<usize>().max(total_tracks_inserted);
 
     Ok(LibraryData {
         albums,
         tags,
-        total_tracks: total_tracks_inserted,
+        total_tracks,
     })
 }
 
@@ -1215,5 +1244,59 @@ mod tests {
             None,
         );
         assert_eq!(track_tags_partial, vec!["Paul Simon", "Arthur Garfunkel"]);
+    }
+
+    #[test]
+    fn test_rescan_preserves_edited_album_and_tracks() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "tagPlayer_rescan_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let album_dir = temp_dir.join("TestArtist").join("TestAlbum");
+        let cache_dir = temp_dir.join("cache");
+        fs::create_dir_all(&album_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        // ダミー音楽ファイルを作成（フォールバックメタデータで title="01 Song", album="TestAlbum", artist="TestArtist"）
+        let file1 = album_dir.join("01 Song.mp3");
+        fs::write(&file1, b"dummy audio content").unwrap();
+
+        // 1回目のスキャン
+        let res1 = scan_and_save_directory(&mut conn, &album_dir, &cache_dir).unwrap();
+        assert_eq!(res1.albums.len(), 1);
+        let album_id = res1.albums[0].id;
+        assert_eq!(res1.albums[0].title, "TestAlbum");
+        assert!(res1.albums[0].tags.contains(&"TestArtist".to_string()));
+
+        // ユーザー編集をシミュレート:
+        // 1) アルバムタイトルを変更
+        crate::db::update_album_title(&conn, album_id, "Edited Album Title").unwrap();
+        // 2) カスタムカバーを設定
+        crate::db::update_album_cover(&conn, album_id, Some("C:/custom_cover.jpg")).unwrap();
+        // 3) デフォルトのアーティストタグを削除し、カスタムタグを追加してPrimaryに設定
+        crate::db::remove_album_tag(&conn, album_id, "TestArtist").unwrap();
+        crate::db::add_album_tag(&conn, album_id, "CustomGenre", "genre").unwrap();
+        crate::db::set_album_primary_tag(&conn, album_id, "CustomGenre", true).unwrap();
+
+        // 2回目のスキャン（同じフォルダを再登録）
+        let res2 = scan_and_save_directory(&mut conn, &album_dir, &cache_dir).unwrap();
+
+        // 重複アルバムが作られず、編集内容がすべて保持されていること
+        assert_eq!(res2.albums.len(), 1);
+        let alb = &res2.albums[0];
+        assert_eq!(alb.id, album_id);
+        assert_eq!(alb.title, "Edited Album Title");
+        assert_eq!(alb.cover_url.as_deref(), Some("C:/custom_cover.jpg"));
+        assert!(!alb.tags.contains(&"TestArtist".to_string()), "削除したデフォルトタグが復活しないこと");
+        assert!(alb.tags.contains(&"CustomGenre".to_string()));
+        assert_eq!(alb.primary_tags, vec!["CustomGenre"]);
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
