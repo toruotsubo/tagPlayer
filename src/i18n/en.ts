@@ -193,6 +193,14 @@ export const en: Translations = {
     noSuggestMatches: "No matching suggestions (Press Enter to add new)",
     playAlbumTip: "Play entire album",
     queueAlbumTip: "Add entire album to queue",
+    reloadMetadataButton: "Reload Metadata",
+    reloadMetadataTip:
+      "Keep album title and cover image, and reload other metadata and tags from audio files",
+    reloadMetadataConfirm: (title: string) =>
+      `Are you sure you want to reload metadata for "${title}"?\n(The album title and cover image will be kept, while other metadata and edited tags will be discarded and reloaded from the audio files.)`,
+    reloadMetadataSuccess: "Metadata reloaded",
+    reloadMetadataError: (err: unknown) =>
+      `Failed to reload metadata: ${String(err)}`,
     deleteAlbumTip:
       "Remove album from library (Audio files will not be deleted)",
     loadingTracks: "Loading tracks...",

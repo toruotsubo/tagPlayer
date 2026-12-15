@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use rusqlite::Connection;
 use tauri::{Manager, State};
 
-use models::{Album, LibraryData, PlaybackStatus, Playlist, Track, TrackWithAlbum};
+use models::{Album, LibraryData, PlaybackStatus, Playlist, ReloadAlbumResult, Track, TrackWithAlbum};
 use player::PlayerManager;
 
 
@@ -378,6 +378,17 @@ async fn reset_album_cover(
     Ok(album)
 }
 
+#[tauri::command]
+async fn reload_album_metadata(
+    app_handle: tauri::AppHandle,
+    album_id: i64,
+) -> Result<ReloadAlbumResult, String> {
+    let db_path = get_db_path(&app_handle)?;
+    let mut conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
+    db::init_db(&conn).map_err(|e| e.to_string())?;
+    scanner::reload_album_metadata(&mut conn, album_id)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let player_manager = PlayerManager::new().expect("Failed to initialize player manager");
@@ -475,6 +486,7 @@ pub fn run() {
             update_album_title,
             update_album_cover,
             reset_album_cover,
+            reload_album_metadata,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

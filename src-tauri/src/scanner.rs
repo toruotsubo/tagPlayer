@@ -9,8 +9,11 @@ use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use crate::db::{get_all_albums, get_all_tags, get_or_create_tag_with_category};
-use crate::models::{LibraryData, RawTrackMeta};
+use crate::db::{
+    cleanup_unused_tags, get_album, get_album_tracks, get_all_albums, get_all_tags,
+    get_or_create_tag_with_category,
+};
+use crate::models::{LibraryData, RawTrackMeta, ReloadAlbumResult};
 
 const SUPPORTED_EXTENSIONS: &[&str] = &["mp3", "flac", "m4a", "wma", "wav", "ogg", "aac"];
 
@@ -982,34 +985,13 @@ pub fn scan_and_save_directory(
             let new_alb_id = tx.last_insert_rowid();
 
             // アルバムデフォルトタグの登録（新規アルバム作成時のみ）
-            let (album_tags, _) = compute_default_tags(
+            insert_default_album_tags(
+                &tx,
+                new_alb_id,
                 &group.artist,
-                None,
-                None,
                 group.genre.as_deref(),
                 group.year,
             );
-
-            for at in album_tags {
-                let (category, is_primary) = if group.genre.as_deref() == Some(at.as_str()) {
-                    ("genre", 1)
-                } else if at == group.artist {
-                    ("artist", 1)
-                } else if group.year.map(|year| year.to_string()) == Some(at.clone()) {
-                    ("release_year", 1)
-                } else {
-                    ("other", 0)
-                };
-                if let Ok(tag_id) = get_or_create_tag_with_category(&tx, &at, category) {
-                    if tag_id > 0 {
-                        let _ = tx.execute(
-                            "INSERT INTO album_tags (album_id, tag_id, is_primary) VALUES (?1, ?2, ?3)
-                             ON CONFLICT(album_id, tag_id) DO UPDATE SET is_primary = MAX(album_tags.is_primary, excluded.is_primary)",
-                            params![new_alb_id, tag_id, is_primary],
-                        );
-                    }
-                }
-            }
 
             new_alb_id
         };
@@ -1036,36 +1018,13 @@ pub fn scan_and_save_directory(
             total_tracks_inserted += 1;
 
             // 曲デフォルトタグの登録（新規トラック登録時のみ）
-            let (_, track_tags) = compute_default_tags(
+            insert_default_track_tags(
+                &tx,
+                track_id,
                 &group.artist,
                 track_meta.track_artist.as_deref(),
                 track_meta.composer.as_deref(),
-                None,
-                None,
             );
-
-            for tt in track_tags {
-                let is_composer = track_meta.composer.as_deref().map_or(false, |comp| {
-                    comp.split([';', '；'])
-                        .any(|c| c.trim().eq_ignore_ascii_case(tt.as_str()))
-                });
-
-                let category = if track_meta.track_artist.as_deref() == Some(tt.as_str()) {
-                    "artist"
-                } else if is_composer {
-                    "composer"
-                } else {
-                    "other"
-                };
-                if let Ok(tag_id) = get_or_create_tag_with_category(&tx, &tt, category) {
-                    if tag_id > 0 {
-                        let _ = tx.execute(
-                            "INSERT OR IGNORE INTO track_tags (track_id, tag_id) VALUES (?1, ?2)",
-                            params![track_id, tag_id],
-                        );
-                    }
-                }
-            }
         }
     }
 
@@ -1080,6 +1039,255 @@ pub fn scan_and_save_directory(
         tags,
         total_tracks,
     })
+}
+
+fn insert_default_album_tags(
+    conn: &Connection,
+    album_id: i64,
+    artist: &str,
+    genre: Option<&str>,
+    release_year: Option<u32>,
+) {
+    let (album_tags, _) = compute_default_tags(artist, None, None, genre, release_year);
+
+    for at in album_tags {
+        let (category, is_primary) = if genre == Some(at.as_str()) {
+            ("genre", 1)
+        } else if at == artist {
+            ("artist", 1)
+        } else if release_year.map(|year| year.to_string()) == Some(at.clone()) {
+            ("release_year", 1)
+        } else {
+            ("other", 0)
+        };
+        if let Ok(tag_id) = get_or_create_tag_with_category(conn, &at, category) {
+            if tag_id > 0 {
+                let _ = conn.execute(
+                    "INSERT INTO album_tags (album_id, tag_id, is_primary) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(album_id, tag_id) DO UPDATE SET is_primary = MAX(album_tags.is_primary, excluded.is_primary)",
+                    params![album_id, tag_id, is_primary],
+                );
+            }
+        }
+    }
+}
+
+fn insert_default_track_tags(
+    conn: &Connection,
+    track_id: i64,
+    album_artist: &str,
+    track_artist: Option<&str>,
+    composer: Option<&str>,
+) {
+    let (_, track_tags) = compute_default_tags(album_artist, track_artist, composer, None, None);
+
+    for tt in track_tags {
+        let is_composer = composer.map_or(false, |comp| {
+            comp.split([';', '；'])
+                .any(|c| c.trim().eq_ignore_ascii_case(tt.as_str()))
+        });
+
+        let category = if track_artist == Some(tt.as_str()) {
+            "artist"
+        } else if is_composer {
+            "composer"
+        } else {
+            "other"
+        };
+        if let Ok(tag_id) = get_or_create_tag_with_category(conn, &tt, category) {
+            if tag_id > 0 {
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO track_tags (track_id, tag_id) VALUES (?1, ?2)",
+                    params![track_id, tag_id],
+                );
+            }
+        }
+    }
+}
+
+/// 指定アルバムのタイトルとカバー画像を維持したまま、その他のメタデータ・タグを破棄し
+/// 音楽ファイルから再読み込みして反映する。
+pub fn reload_album_metadata(
+    conn: &mut Connection,
+    album_id: i64,
+) -> Result<ReloadAlbumResult, String> {
+    let current_title: String = conn
+        .query_row(
+            "SELECT title FROM albums WHERE id = ?1",
+            params![album_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| "対象のアルバムが見つかりませんでした".to_string())?;
+
+    let existing_tracks: Vec<(i64, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, file_path
+                 FROM tracks
+                 WHERE album_id = ?1
+                 ORDER BY COALESCE(disc_number, 1) ASC, COALESCE(track_number, 9999) ASC, id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![album_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r.map_err(|e| e.to_string())?);
+        }
+        list
+    };
+
+    if existing_tracks.is_empty() {
+        return Err("再読み込み対象のトラックがありません".to_string());
+    }
+
+    let mut reloaded_tracks: Vec<(i64, RawTrackMeta)> = Vec::new();
+    let mut missing_track_ids: Vec<i64> = Vec::new();
+
+    for (track_id, file_path) in existing_tracks {
+        let path = Path::new(&file_path);
+        if path.exists() && path.is_file() {
+            if let Some(meta) = read_track_metadata(path) {
+                reloaded_tracks.push((track_id, meta));
+            } else {
+                missing_track_ids.push(track_id);
+            }
+        } else {
+            missing_track_ids.push(track_id);
+        }
+    }
+
+    if reloaded_tracks.is_empty() {
+        return Err(
+            "対象の音楽ファイルが見つかりませんでした。ファイルが移動または削除された可能性があります。"
+                .to_string(),
+        );
+    }
+
+    let new_artist = reloaded_tracks
+        .iter()
+        .find_map(|(_, m)| {
+            let trimmed = m.album_artist.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("Unknown Artist") {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            reloaded_tracks
+                .first()
+                .map(|(_, m)| m.album_artist.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Unknown Artist".to_string())
+        });
+
+    let new_genre = reloaded_tracks
+        .iter()
+        .find_map(|(_, m)| m.genre.clone());
+
+    let new_release_year = reloaded_tracks
+        .iter()
+        .find_map(|(_, m)| m.release_year.filter(|&y| y > 0));
+
+    let conflict_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM albums WHERE title = ?1 AND artist = ?2 AND id != ?3)",
+            params![current_title, new_artist, album_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+
+    if conflict_exists {
+        return Err(format!(
+            "同じアルバムタイトル「{}」・アーティスト「{}」のアルバムが既に存在するため更新できません",
+            current_title, new_artist
+        ));
+    }
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    // アルバムタグ・曲タグをいったんすべて破棄
+    tx.execute("DELETE FROM album_tags WHERE album_id = ?1", params![album_id])
+        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM track_tags WHERE track_id IN (SELECT id FROM tracks WHERE album_id = ?1)",
+        params![album_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    // 存在しない音楽ファイルのトラックを削除
+    for missing_id in &missing_track_ids {
+        tx.execute(
+            "DELETE FROM playlist_tracks WHERE track_id = ?1",
+            params![missing_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM tracks WHERE id = ?1", params![missing_id])
+            .map_err(|e| e.to_string())?;
+    }
+
+    // このアルバム専用だった古いタグを解放してから再登録する
+    let _ = cleanup_unused_tags(&tx);
+
+    // アルバムのタイトルとカバー画像は維持し、artist / release_year / genre を再反映
+    tx.execute(
+        "UPDATE albums SET artist = ?1, release_year = ?2, genre = ?3 WHERE id = ?4",
+        params![new_artist, new_release_year, new_genre, album_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    // デフォルトアルバムタグを再生成
+    insert_default_album_tags(
+        &tx,
+        album_id,
+        &new_artist,
+        new_genre.as_deref(),
+        new_release_year,
+    );
+
+    // 各トラックのメタデータとデフォルト曲タグを再反映
+    for (track_id, meta) in &reloaded_tracks {
+        tx.execute(
+            "UPDATE tracks
+             SET title = ?1,
+                 artist = ?2,
+                 composer = ?3,
+                 track_number = ?4,
+                 disc_number = ?5,
+                 duration_secs = ?6
+             WHERE id = ?7",
+            params![
+                meta.title,
+                meta.track_artist,
+                meta.composer,
+                meta.track_number,
+                meta.disc_number,
+                meta.duration_secs,
+                track_id,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        insert_default_track_tags(
+            &tx,
+            *track_id,
+            &new_artist,
+            meta.track_artist.as_deref(),
+            meta.composer.as_deref(),
+        );
+    }
+
+    tx.commit().map_err(|e| e.to_string())?;
+
+    let album = get_album(conn, album_id).map_err(|e| e.to_string())?;
+    let tracks = get_album_tracks(conn, album_id).map_err(|e| e.to_string())?;
+
+    Ok(ReloadAlbumResult { album, tracks })
 }
 
 #[cfg(test)]
@@ -1296,6 +1504,95 @@ mod tests {
         assert!(!alb.tags.contains(&"TestArtist".to_string()), "削除したデフォルトタグが復活しないこと");
         assert!(alb.tags.contains(&"CustomGenre".to_string()));
         assert_eq!(alb.primary_tags, vec!["CustomGenre"]);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_reload_album_metadata_keeps_title_and_cover_and_resets_rest() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "tagPlayer_reload_meta_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let album_dir = temp_dir.join("ReloadArtist").join("OriginalAlbum");
+        let cache_dir = temp_dir.join("cache");
+        fs::create_dir_all(&album_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let file1 = album_dir.join("01 First Song.mp3");
+        let file2 = album_dir.join("02 Second Song.mp3");
+        fs::write(&file1, b"dummy audio 1").unwrap();
+        fs::write(&file2, b"dummy audio 2").unwrap();
+
+        let scan_res = scan_and_save_directory(&mut conn, &album_dir, &cache_dir).unwrap();
+        assert_eq!(scan_res.albums.len(), 1);
+        let album_id = scan_res.albums[0].id;
+        let initial_tracks = crate::db::get_album_tracks(&conn, album_id).unwrap();
+        assert_eq!(initial_tracks.len(), 2);
+
+        // ユーザー編集をシミュレート: タイトル・カバー画像・アルバムタグ・曲タグ・古いメタデータを変更
+        crate::db::update_album_title(&conn, album_id, "Custom Kept Title").unwrap();
+        crate::db::update_album_cover(&conn, album_id, Some("C:/custom_kept_cover.png")).unwrap();
+        conn.execute(
+            "UPDATE albums SET artist = 'Stale Artist', genre = 'Stale Genre', release_year = 1999 WHERE id = ?1",
+            params![album_id],
+        )
+        .unwrap();
+        crate::db::remove_album_tag(&conn, album_id, "ReloadArtist").unwrap();
+        crate::db::add_album_tag(&conn, album_id, "UserCustomAlbumTag", "other").unwrap();
+        crate::db::add_track_tag(&conn, initial_tracks[0].id, "UserCustomTrackTag", "other").unwrap();
+        conn.execute(
+            "UPDATE tracks SET title = 'Stale Track Title', artist = 'Stale Track Artist', composer = 'Stale Composer', track_number = 99 WHERE id = ?1",
+            params![initial_tracks[0].id],
+        )
+        .unwrap();
+
+        // 2曲目のファイルを削除し、1曲目のみ存在する状態で再読み込み
+        fs::remove_file(&file2).unwrap();
+
+        let reloaded = reload_album_metadata(&mut conn, album_id).unwrap();
+
+        // タイトルとカバー画像は維持されていること
+        assert_eq!(reloaded.album.id, album_id);
+        assert_eq!(reloaded.album.title, "Custom Kept Title");
+        assert_eq!(
+            reloaded.album.cover_url.as_deref(),
+            Some("C:/custom_kept_cover.png")
+        );
+
+        // その他のアルバムメタデータ・タグはいったん破棄され、再読み込みが反映されていること
+        assert_eq!(reloaded.album.artist, "ReloadArtist");
+        assert_eq!(reloaded.album.genre, None);
+        assert_eq!(reloaded.album.release_year, None);
+        assert_eq!(reloaded.album.tags, vec!["ReloadArtist"]);
+        assert_eq!(reloaded.album.primary_tags, vec!["ReloadArtist"]);
+
+        // 削除されたファイルのトラックは除外され、残ったトラックのメタデータとタグが再読み込みされていること
+        assert_eq!(reloaded.tracks.len(), 1);
+        assert_eq!(reloaded.tracks[0].id, initial_tracks[0].id);
+        assert_eq!(reloaded.tracks[0].title, "01 First Song");
+        assert_eq!(reloaded.tracks[0].artist, None);
+        assert_eq!(reloaded.tracks[0].composer, None);
+        assert_eq!(reloaded.tracks[0].track_number, Some(1));
+        assert!(reloaded.tracks[0].tags.is_empty());
+
+        // 使われなくなったカスタムタグが掃除されていること
+        let all_tags = crate::db::get_all_tags(&conn).unwrap();
+        assert!(!all_tags.iter().any(|t| t.name == "UserCustomAlbumTag"));
+        assert!(!all_tags.iter().any(|t| t.name == "UserCustomTrackTag"));
+
+        // 全ファイルが消えた場合はエラーとなり、既存データが破壊されないこと
+        fs::remove_file(&file1).unwrap();
+        let err_res = reload_album_metadata(&mut conn, album_id);
+        assert!(err_res.is_err());
+        let still_existing = crate::db::get_album_tracks(&conn, album_id).unwrap();
+        assert_eq!(still_existing.len(), 1);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

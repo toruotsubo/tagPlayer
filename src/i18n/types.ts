@@ -179,6 +179,11 @@ export interface Translations {
     noSuggestMatches: string;
     playAlbumTip: string;
     queueAlbumTip: string;
+    reloadMetadataButton: string;
+    reloadMetadataTip: string;
+    reloadMetadataConfirm: (title: string) => string;
+    reloadMetadataSuccess: string;
+    reloadMetadataError: (err: unknown) => string;
     deleteAlbumTip: string;
     loadingTracks: string;
     noTracks: string;

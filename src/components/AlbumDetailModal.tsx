@@ -15,10 +15,11 @@ import {
   Star,
   Image,
   RotateCcw,
+  RefreshCw,
   Loader2,
   Pencil,
 } from "lucide-react";
-import { Album, TagCategory, TagItem, Track, TrackWithAlbum, categoryDotClasses } from "../types/music";
+import { Album, ReloadAlbumResult, TagCategory, TagItem, Track, TrackWithAlbum, categoryDotClasses } from "../types/music";
 import { invoke } from "@tauri-apps/api/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -40,6 +41,7 @@ interface AlbumDetailModalProps {
   onQueueAlbum?: (album: Album, tracks: Track[]) => void;
   onDeleteAlbum?: (albumId: number) => Promise<void>;
   onAlbumUpdated?: (album: Album, toastMsg?: string) => void;
+  onAlbumMetadataReloaded?: (album: Album, tracks: Track[], toastMsg?: string) => void;
   onTagsChanged?: () => void;
   ignoreLeadingThe?: boolean;
 }
@@ -59,6 +61,7 @@ export const AlbumDetailModal: React.FC<AlbumDetailModalProps> = ({
   onQueueAlbum,
   onDeleteAlbum,
   onAlbumUpdated,
+  onAlbumMetadataReloaded,
   onTagsChanged,
   ignoreLeadingThe = false,
 }) => {
@@ -69,6 +72,7 @@ export const AlbumDetailModal: React.FC<AlbumDetailModalProps> = ({
   const [tracks, setTracks] = useState<Track[]>([]);
   const [loadingTracks, setLoadingTracks] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [isReloadingMetadata, setIsReloadingMetadata] = useState(false);
   const [isUpdatingCover, setIsUpdatingCover] = useState(false);
   const [coverCacheBuster, setCoverCacheBuster] = useState<number>(Date.now());
 
@@ -467,6 +471,38 @@ const handleDeleteAlbum = async () => {
     console.error("Delete album error", err);
   } finally {
     setIsDeleting(false);
+  }
+};
+
+const handleReloadMetadata = async () => {
+  if (!activeAlbum || isReloadingMetadata || isDeleting) return;
+  const confirmed = window.confirm(
+    t.albumDetailModal.reloadMetadataConfirm(activeAlbum.title)
+  );
+  if (!confirmed) return;
+
+  try {
+    setIsReloadingMetadata(true);
+    const result = await invoke<ReloadAlbumResult>("reload_album_metadata", {
+      albumId: activeAlbum.id,
+    });
+    setActiveAlbum(result.album);
+    setTracks(result.tracks);
+    setSelectedTrackIds(new Set());
+    setLastSelectedTrackIndex(null);
+    setIsAddingAlbumTag(false);
+    setNewAlbumTag("");
+    setBatchTrackTag("");
+    onAlbumMetadataReloaded?.(
+      result.album,
+      result.tracks,
+      t.albumDetailModal.reloadMetadataSuccess
+    );
+  } catch (err) {
+    console.error("Failed to reload album metadata", err);
+    alert(t.albumDetailModal.reloadMetadataError(err));
+  } finally {
+    setIsReloadingMetadata(false);
   }
 };
 
@@ -907,18 +943,35 @@ return (
             )}
           </div>
 
-          {/* Album Delete Button */}
-          {onDeleteAlbum && (
+          <div className="flex items-center gap-2">
+            {/* Reload Metadata Button */}
             <button
-              onClick={handleDeleteAlbum}
-              disabled={isDeleting}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-zinc-800/80 hover:bg-red-950/50 text-zinc-400 hover:text-red-400 border border-zinc-700/60 hover:border-red-500/40 text-xs font-medium transition cursor-pointer disabled:opacity-50"
-              title={t.albumDetailModal.deleteAlbumTip}
+              type="button"
+              onClick={handleReloadMetadata}
+              disabled={isReloadingMetadata || isDeleting}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-zinc-800/80 hover:bg-zinc-700/80 text-zinc-300 hover:text-zinc-100 border border-zinc-700/60 hover:border-zinc-600 text-xs font-medium transition cursor-pointer disabled:opacity-50"
+              title={t.albumDetailModal.reloadMetadataTip}
             >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>{t.common.delete}</span>
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${isReloadingMetadata ? "animate-spin" : ""}`}
+              />
+              <span>{t.albumDetailModal.reloadMetadataButton}</span>
             </button>
-          )}
+
+            {/* Album Delete Button */}
+            {onDeleteAlbum && (
+              <button
+                type="button"
+                onClick={handleDeleteAlbum}
+                disabled={isDeleting || isReloadingMetadata}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-zinc-800/80 hover:bg-red-950/50 text-zinc-400 hover:text-red-400 border border-zinc-700/60 hover:border-red-500/40 text-xs font-medium transition cursor-pointer disabled:opacity-50"
+                title={t.albumDetailModal.deleteAlbumTip}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>{t.common.delete}</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

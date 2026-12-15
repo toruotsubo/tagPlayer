@@ -77,6 +77,12 @@ pub struct LibraryData {
     pub total_tracks: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReloadAlbumResult {
+    pub album: Album,
+    pub tracks: Vec<Track>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RawTrackMeta {
     pub file_path: String,

@@ -57,6 +57,11 @@ export interface LibraryData {
   total_tracks: number;
 }
 
+export interface ReloadAlbumResult {
+  album: Album;
+  tracks: Track[];
+}
+
 export interface PlaybackStatus {
   is_playing: boolean;
   position_secs: number;

@@ -191,6 +191,14 @@ export const ja: Translations = {
     noSuggestMatches: "一致する候補がありません（Enterで新規追加）",
     playAlbumTip: "アルバム全曲を再生",
     queueAlbumTip: "アルバム全曲を再生キューに追加",
+    reloadMetadataButton: "メタデータ再読み込み",
+    reloadMetadataTip:
+      "アルバムタイトルとカバー画像を維持し、その他のメタデータとタグを音楽ファイルから再読み込み",
+    reloadMetadataConfirm: (title: string) =>
+      `アルバム「${title}」のメタデータを再読み込みしますか？\n（アルバムタイトルとカバー画像は維持されますが、その他のメタデータや編集したタグは破棄され、音楽ファイルから再読み込みされます）`,
+    reloadMetadataSuccess: "メタデータを再読み込みしました",
+    reloadMetadataError: (err: unknown) =>
+      `メタデータの再読み込みに失敗しました: ${String(err)}`,
     deleteAlbumTip:
       "アルバムをライブラリから削除（音楽ファイル自体は削除されません）",
     loadingTracks: "トラック読み込み中...",

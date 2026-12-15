@@ -502,6 +502,34 @@ function App() {
     }
   };
 
+  const handleAlbumMetadataReloaded = async (
+    updatedAlbum: Album,
+    updatedTracks: Track[],
+    toastMsg?: string
+  ) => {
+    setModalAlbum(updatedAlbum);
+    const updatedTrackMap = new Map(updatedTracks.map((tr) => [tr.id, tr]));
+    setQueue((prev) =>
+      prev.map((tr) => {
+        if (tr.album_id !== updatedAlbum.id) return tr;
+        const fresh = updatedTrackMap.get(tr.id);
+        if (!fresh) return tr;
+        return {
+          ...fresh,
+          album_title: updatedAlbum.title,
+          album_artist: updatedAlbum.artist,
+          cover_url: updatedAlbum.cover_url,
+        };
+      })
+    );
+    await loadLibrary();
+    loadPlaylists();
+    invalidateTagTracks();
+    if (toastMsg) {
+      showToast(toastMsg);
+    }
+  };
+
   // アルバムのライブラリからの削除
   const handleDeleteAlbum = async (albumId: number) => {
     const targetAlbum = library.albums.find((a) => a.id === albumId);
@@ -1249,6 +1277,7 @@ function App() {
         onQueueAlbum={handleQueueAlbum}
         onDeleteAlbum={handleDeleteAlbum}
         onAlbumUpdated={handleAlbumUpdated}
+        onAlbumMetadataReloaded={handleAlbumMetadataReloaded}
         onTagsChanged={() => {
           loadLibrary();
           invalidateTagTracks();
