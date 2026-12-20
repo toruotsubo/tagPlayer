@@ -537,7 +537,7 @@ const handleChangeCover = async () => {
       filters: [
         {
           name: "Images",
-          extensions: ["jpg", "jpeg", "png", "webp", "bmp", "gif"],
+          extensions: ["jpg", "jpeg", "png", "webp", "avif", "bmp", "gif"],
         },
       ],
       title: t.albumDetailModal.changeCoverTip,

@@ -42,7 +42,11 @@ pub fn find_folder_cover(dir: &Path) -> Option<(Vec<u8>, Option<String>)> {
                     .and_then(|e| e.to_str())
                     .map(|e| {
                         let lower = e.to_ascii_lowercase();
-                        lower == "jpg" || lower == "jpeg" || lower == "png" || lower == "webp"
+                        lower == "jpg"
+                            || lower == "jpeg"
+                            || lower == "png"
+                            || lower == "webp"
+                            || lower == "avif"
                     })
                     .unwrap_or(false);
 
@@ -67,15 +71,20 @@ pub fn find_folder_cover(dir: &Path) -> Option<(Vec<u8>, Option<String>)> {
             .and_then(|f| f.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        let stem = path
+            .file_stem()
+            .and_then(|f| f.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
 
         // 2KB以下の画像で、他に大きな画像がある場合はダミー/破損画像の可能性が極めて高いため優先度を最低に
         if size <= 2048 && has_larger_images {
             return (-100, size);
         }
 
-        let base_score = if name == "cover.jpg" || name == "cover.png" || name == "cover.jpeg" {
+        let base_score = if stem == "cover" {
             100
-        } else if name == "folder.jpg" || name == "folder.png" || name == "folder.jpeg" {
+        } else if stem == "folder" {
             // folder.jpg でも 2KB 以下なら低スコア、10KB超の正常な画像なら高スコア
             if size > 10240 {
                 95
@@ -84,11 +93,7 @@ pub fn find_folder_cover(dir: &Path) -> Option<(Vec<u8>, Option<String>)> {
             } else {
                 -50
             }
-        } else if name.starts_with("albumart")
-            && (name.ends_with("large.jpg")
-                || name.ends_with("large.jpeg")
-                || name.ends_with("large.png"))
-        {
+        } else if stem.starts_with("albumart") && stem.ends_with("large") {
             90
         } else if name.starts_with("front") {
             85
@@ -112,20 +117,16 @@ pub fn find_folder_cover(dir: &Path) -> Option<(Vec<u8>, Option<String>)> {
 
     for (best_path, _) in image_files {
         if let Ok(data) = fs::read(&best_path) {
-            let mime = if best_path
+            let mime = match best_path
                 .extension()
-                .map(|e| e.eq_ignore_ascii_case("png"))
-                .unwrap_or(false)
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .as_deref()
             {
-                Some("image/png".to_string())
-            } else if best_path
-                .extension()
-                .map(|e| e.eq_ignore_ascii_case("webp"))
-                .unwrap_or(false)
-            {
-                Some("image/webp".to_string())
-            } else {
-                Some("image/jpeg".to_string())
+                Some("png") => Some("image/png".to_string()),
+                Some("webp") => Some("image/webp".to_string()),
+                Some("avif") => Some("image/avif".to_string()),
+                _ => Some("image/jpeg".to_string()),
             };
             return Some((data, mime));
         }
@@ -804,6 +805,7 @@ pub fn save_cover_art(
     let ext = match mime {
         Some("image/png") => "png",
         Some("image/webp") => "webp",
+        Some("image/avif") => "avif",
         _ => "jpg",
     };
 
@@ -1593,6 +1595,41 @@ mod tests {
         assert!(err_res.is_err());
         let still_existing = crate::db::get_album_tracks(&conn, album_id).unwrap();
         assert_eq!(still_existing.len(), 1);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_find_folder_cover_and_save_avif() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("tagPlayer_avif_test_{}", unique));
+        let cache_dir = temp_dir.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let other_jpg = temp_dir.join("other.jpg");
+        let cover_avif = temp_dir.join("cover.avif");
+        fs::write(&other_jpg, vec![0xFFu8; 4096]).unwrap();
+        let avif_bytes = vec![0x00u8; 4096];
+        fs::write(&cover_avif, &avif_bytes).unwrap();
+
+        let cover = find_folder_cover(&temp_dir);
+        assert!(cover.is_some(), "Should find cover.avif in directory");
+        let (data, mime) = cover.unwrap();
+        assert_eq!(data, avif_bytes);
+        assert_eq!(mime.as_deref(), Some("image/avif"));
+
+        let saved_path = save_cover_art(&cache_dir, "TestAlbum-TestArtist", &data, mime.as_deref());
+        assert!(saved_path.is_some(), "Should save AVIF cover art to cache");
+        let saved_path_str = saved_path.unwrap();
+        assert!(
+            saved_path_str.ends_with(".avif"),
+            "Cached AVIF cover should have .avif extension, got {}",
+            saved_path_str
+        );
+        assert!(Path::new(&saved_path_str).exists());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

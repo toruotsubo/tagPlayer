@@ -341,8 +341,8 @@ async fn update_album_cover(
         .unwrap_or("jpg")
         .to_lowercase();
 
-    if !["jpg", "jpeg", "png", "webp", "bmp", "gif"].contains(&ext.as_str()) {
-        return Err("対応していない画像形式です (jpg, png, webp, bmp, gif のみ)".to_string());
+    if !["jpg", "jpeg", "png", "webp", "avif", "bmp", "gif"].contains(&ext.as_str()) {
+        return Err("対応していない画像形式です (jpg, png, webp, avif, bmp, gif のみ)".to_string());
     }
 
     let covers_dir = get_cache_dir(&app_handle)?;
